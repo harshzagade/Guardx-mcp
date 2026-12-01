@@ -6,6 +6,24 @@ actual git history — no invented features.
 ## [Unreleased]
 
 ### Added
+- `audit_dependencies`: SARIF output mode — `sarif_output=True` emits the
+  report as SARIF 2.1.0 JSON (one rule per vulnerability id with an
+  osv.dev help link, one result per package+vulnerability,
+  CRITICAL/HIGH as `error`, MEDIUM as `warning`, LOW/UNKNOWN as `note`,
+  each result pointing at the manifest file on the dependency's
+  declaration line, with the package, version, ecosystem, aliases,
+  CVSS score and fixed-version guidance in `properties`; run
+  properties carry the audit counts), mirroring the `scan_secrets`
+  SARIF mode so dependency vulns land in GitHub code scanning too. The
+  `min_severity` filter applies first, so the SARIF carries only the
+  vulnerabilities the text report would show; a clean scan is a valid
+  empty SARIF, and error paths (missing file, unsupported manifest,
+  invalid filter) stay plain-text errors.
+- `tests/test_sarif_dependencies.py`: 7 unit tests (SARIF shape, levels
+  and locations, one rule per vuln id across packages, clean-scan empty
+  SARIF, `min_severity` filter in SARIF, fixed-version guidance in the
+  message and properties, error paths stay text, text report unchanged
+  without the flag).
 - `audit_dependencies`: Pipenv support — `Pipfile.lock` (`default` +
   `develop` sections, `==` pins only; unpinned, editable, and
   git/path entries skipped) and `Pipfile` (`[packages]` /

@@ -856,6 +856,18 @@ def _report_json(path, scanned, findings, unique, sev_counts, suppressed=0,
 
 _SARIF_LEVELS = {"HIGH": "error", "MED": "warning", "LOW": "note"}
 
+# SARIF levels for dependency findings, whose CVSS bands are wider than
+# the secret scanner's HIGH/MED/LOW: CRITICAL joins HIGH at `error`,
+# MEDIUM is `warning`, and LOW plus unscored (UNKNOWN) findings are
+# `note` — the lowest band a SARIF consumer can filter on.
+_DEP_SARIF_LEVELS = {
+    "CRITICAL": "error",
+    "HIGH": "error",
+    "MEDIUM": "warning",
+    "LOW": "note",
+    "UNKNOWN": "note",
+}
+
 
 def _report_sarif(path, scan_root, scanned, findings, unique, sev_counts,
                   suppressed=0, since=None, history=None, skipped_large=0,
@@ -939,6 +951,110 @@ def _report_sarif(path, scan_root, scanned, findings, unique, sev_counts,
         run["properties"]["config"] = os.path.relpath(
             config["path"], scan_root
         )
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [run],
+    }
+
+
+def _report_sarif_dependencies(path, manifest_text, findings, checked,
+                               vulnerable_packages, ecosystems,
+                               cache_hits=0, lookups_failed=0,
+                               min_severity=None, filtered_out=0):
+    """Build the SARIF 2.1.0 report dict for an `audit_dependencies` run.
+
+    Mirrors the `scan_secrets` SARIF mode: one rule per distinct
+    vulnerability id (first-seen order, each with an osv.dev help link),
+    one result per (package, vulnerability) — CRITICAL/HIGH map to
+    `error`, MEDIUM to `warning`, LOW/UNKNOWN to `note`. Each result
+    points at the manifest file, on the line where the package is
+    declared when it can be found there (line 1 otherwise), and carries
+    the package, version, ecosystem, aliases, CVSS score and
+    fixed-version guidance in `properties`. Run-level counts
+    (dependencies checked, vulnerable packages, ecosystems, OSV cache
+    hits, failed lookups) ride along in `properties`, plus the severity
+    floor and hidden count when a `min_severity` filter is in effect.
+    Each finding is a dict with keys: name, version, ecosystem, id,
+    label, score, summary, aliases, guidance, fixed.
+    """
+    lines = manifest_text.splitlines()
+
+    def _decl_line(name):
+        for i, line in enumerate(lines, 1):
+            if name in line:
+                return i
+        return 1
+
+    rules = []
+    seen_ids = {}
+    for f in findings:
+        if f["id"] not in seen_ids:
+            seen_ids[f["id"]] = f
+    for vid, f in seen_ids.items():
+        rules.append({
+            "id": vid,
+            "shortDescription": {
+                "text": f"{vid}: {f['summary']}" if f["summary"] else vid,
+            },
+            "defaultConfiguration": {
+                "level": _DEP_SARIF_LEVELS[f["label"]],
+            },
+            "helpUri": f"https://osv.dev/vulnerability/{vid}",
+        })
+    results = []
+    for f in findings:
+        tag = f" [{f['label']}" + (
+            f" {f['score']:g}]" if f["score"] is not None else "]"
+        )
+        message = f"{f['name']}=={f['version']}{tag}"
+        if f["summary"]:
+            message += f": {f['summary']}"
+        if f["guidance"]:
+            message += f" — {f['guidance']}"
+        result = {
+            "ruleId": f["id"],
+            "level": _DEP_SARIF_LEVELS[f["label"]],
+            "message": {"text": message},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": os.path.basename(path)},
+                    "region": {"startLine": _decl_line(f["name"])},
+                },
+            }],
+            "properties": {
+                "package": f["name"],
+                "version": f["version"],
+                "ecosystem": f["ecosystem"],
+                "aliases": list(f["aliases"]),
+            },
+        }
+        if f["score"] is not None:
+            result["properties"]["cvssScore"] = f["score"]
+        if f["fixed"]:
+            result["properties"]["fixedVersion"] = f["fixed"]
+        results.append(result)
+    properties = {
+        "dependenciesChecked": checked,
+        "vulnerablePackages": vulnerable_packages,
+        "ecosystems": list(ecosystems),
+        "cacheHits": cache_hits,
+        "lookupsFailed": lookups_failed,
+    }
+    if min_severity is not None:
+        properties["minSeverity"] = min_severity
+        properties["filteredOut"] = filtered_out
+    run = {
+        "tool": {
+            "driver": {
+                "name": "GuardX",
+                "informationUri": "https://github.com/harshzagade/Guardx-mcp",
+                "rules": rules,
+            },
+        },
+        "results": results,
+        "properties": properties,
+    }
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -2656,7 +2772,8 @@ def _dedupe_deps(deps: list) -> tuple[list, int]:
 
 
 @mcp.tool()
-async def audit_dependencies(path: str, min_severity: str | None = None) -> str:
+async def audit_dependencies(path: str, min_severity: str | None = None,
+                             sarif_output: bool = False) -> str:
     """Audit a dependency manifest against the OSV vulnerability database.
 
     Supports Python (requirements.txt, Pipenv's `Pipfile.lock` and
@@ -2714,6 +2831,15 @@ async def audit_dependencies(path: str, min_severity: str | None = None) -> str:
             version, or "no fixed version released" when an affected
             range has no fix yet; vulnerabilities without range data
             carry no guidance.
+        sarif_output: Return the report as SARIF 2.1.0 JSON instead of
+            the text report (one rule per vulnerability id, one result
+            per package+vulnerability, CRITICAL/HIGH as `error`,
+            MEDIUM as `warning`, LOW/UNKNOWN as `note`, locations
+            pointing at the manifest file on the dependency's
+            declaration line), for GitHub code scanning and other
+            SARIF consumers. The `min_severity` filter applies first,
+            so the SARIF carries only the vulnerabilities the text
+            report would show.
 
     Returns:
         A report of known vulnerabilities (OSV/CVE ids and summaries).
@@ -2822,6 +2948,7 @@ async def audit_dependencies(path: str, min_severity: str | None = None) -> str:
                 results.append((name, version, vulns, eco))
 
     vuln_blocks = []
+    dep_findings = []
     errors = 0
     vuln_pkgs = 0
     filtered_out = 0
@@ -2851,16 +2978,29 @@ async def audit_dependencies(path: str, min_severity: str | None = None) -> str:
             fixed, unfixed = _vuln_fixed_versions(v, version, eco)
             if fixed:
                 # The highest fixed version closes every affected range.
-                guidance = f" — upgrade to >= {fixed[-1]}"
+                guidance_text = f"upgrade to >= {fixed[-1]}"
             elif unfixed:
-                guidance = " — no fixed version released"
+                guidance_text = "no fixed version released"
             else:
-                guidance = ""
+                guidance_text = ""
+            guidance = f" — {guidance_text}" if guidance_text else ""
             ids.append(
                 f"      - {vuln_label}"
                 + (f": {summary}" if summary else "")
                 + guidance
             )
+            dep_findings.append({
+                "name": name,
+                "version": version,
+                "ecosystem": eco,
+                "id": vid,
+                "label": label,
+                "score": score,
+                "summary": summary,
+                "aliases": list(v.get("aliases", []) or []),
+                "guidance": guidance_text,
+                "fixed": fixed[-1] if fixed else None,
+            })
         vuln_blocks.append(
             f"  [!] {name}=={version}  -> {len(kept)} known vuln(s)\n" + "\n".join(ids)
         )
@@ -2881,6 +3021,11 @@ async def audit_dependencies(path: str, min_severity: str | None = None) -> str:
         header += f"\nOSV cache hits: {cache_hits}"
     if errors:
         header += f"\nLookups failed (network): {errors}"
+    if sarif_output:
+        return json.dumps(_report_sarif_dependencies(
+            path, text, dep_findings, len(unique_triples), vuln_pkgs,
+            ecosystems, cache_hits, errors,
+            min_severity=min_label, filtered_out=filtered_out), indent=2)
     if not vuln_blocks:
         return header + "\n\nNo known vulnerabilities found. [OK]"
     return header + "\n\n" + "\n\n".join(vuln_blocks)
