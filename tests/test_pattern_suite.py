@@ -108,6 +108,24 @@ CASES = {
             'greeting = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"',
         ],
     ),
+    "AWS Session Token": (
+        "HIGH",
+        [
+            # Session-token fixtures are built by concatenation, like
+            # the Stripe fixtures above: GitHub push protection
+            # rejects blobs containing literal secret-shaped strings,
+            # even obviously fake test fixtures. The runtime values
+            # are identical, so the assertions test the real pattern.
+            'aws_session_token = "' + "FQoGZXIvYXdz" + "A" * 60 + '"',
+            "export AWS_SESSION_TOKEN=" + "FQoGZXIvYXdz" + "B" * 100,
+        ],
+        [
+            # 22 chars total — below the 52-char minimum
+            "# example prefix FQoGZXIvYXdz" + "A" * 10,
+            # wrong prefix (E, not F), long enough otherwise
+            '"' + "EQoGZXIvYXdz" + "A" * 60 + '"',
+        ],
+    ),
     "GitHub Token": (
         "HIGH",
         [

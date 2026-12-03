@@ -72,6 +72,14 @@ SECRET_PATTERNS = {
             r"(?i)aws.{0,20}?(secret|key).{0,5}['\"][0-9a-zA-Z/+]{40}['\"]"
         ),
     ),
+    "AWS Session Token": (
+        "HIGH",
+        # STS session tokens are long base64 blobs starting with the
+        # literal prefix FQoGZXIvYXdz; 40+ trailing chars (52 total)
+        # keeps truncated examples and short lookalikes clean while
+        # real tokens (hundreds of chars) match comfortably.
+        re.compile(r"\bFQoGZXIvYXdz[A-Za-z0-9+/=]{40,}"),
+    ),
     "GitHub Token": (
         "HIGH",
         re.compile(r"\bgh[pousr]_[0-9A-Za-z]{36,}\b"),

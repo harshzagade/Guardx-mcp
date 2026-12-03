@@ -6,6 +6,8 @@ actual git history — no invented features.
 ## [Unreleased]
 
 ### Added
+- `scan_secrets`: AWS session-token pattern — STS session tokens (the `FQoGZXIvYXdz...` base64 form, 52+ chars) are flagged HIGH, so a committed temporary credential is caught alongside the access-key and secret-key patterns; truncated examples and wrong-prefix lookalikes stay clean.
+- `tests/test_pattern_suite.py`: 2 new cases for the AWS session-token pattern (quoted assignment + bare `export` forms as true positives; a truncated 22-char token and a wrong-prefix string as false positives).
 - `audit_dependencies`: SARIF output mode — `sarif_output=True` emits the
   report as SARIF 2.1.0 JSON (one rule per vulnerability id with an
   osv.dev help link, one result per package+vulnerability,
