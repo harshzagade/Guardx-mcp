@@ -985,6 +985,9 @@ def _report_sarif_dependencies(path, manifest_text, findings, checked,
     floor and hidden count when a `min_severity` filter is in effect.
     Each finding is a dict with keys: name, version, ecosystem, id,
     label, score, summary, aliases, guidance, fixed.
+    When *findings* is non-empty, run ``properties`` also carries a
+    ``worstSeverityByPackage`` dict mapping ``"name==version"`` to
+    ``{"label": label}`` (plus ``"score": score`` when scored).
     """
     lines = manifest_text.splitlines()
 
@@ -1052,6 +1055,15 @@ def _report_sarif_dependencies(path, manifest_text, findings, checked,
     if min_severity is not None:
         properties["minSeverity"] = min_severity
         properties["filteredOut"] = filtered_out
+    if findings:
+        worst = _worst_severity_per_package(findings)
+        wsbp = {}
+        for name, version, label, score in worst:
+            entry: dict = {"label": label}
+            if score is not None:
+                entry["score"] = score
+            wsbp[f"{name}=={version}"] = entry
+        properties["worstSeverityByPackage"] = wsbp
     run = {
         "tool": {
             "driver": {
@@ -2657,6 +2669,48 @@ def _vuln_severity(vuln: dict) -> tuple[str, float | None]:
     return "UNKNOWN", score
 
 
+def _worst_severity_per_package(
+    findings: list[dict],
+) -> list[tuple[str, str, str, float | None]]:
+    """Return one ``(name, version, label, score)`` tuple per distinct
+    package in *findings*, where ``label``/``score`` represent the
+    package's worst kept vulnerability.
+
+    "Worst" is determined first by ``_SEVERITY_RANKS[label]`` (highest
+    rank wins), then by score descending within the same rank. A package
+    whose vulnerabilities are all unscored is ``UNKNOWN`` with
+    ``score=None``. The returned list is sorted worst-first (highest
+    rank first); packages at the same rank are ordered alphabetically by
+    name, then by version.
+    """
+    best: dict = {}
+    for f in findings:
+        key = (f["name"], f["version"])
+        label, score = f["label"], f["score"]
+        rank = _SEVERITY_RANKS[label]
+        if key not in best:
+            best[key] = (label, score)
+        else:
+            cur_label, cur_score = best[key]
+            cur_rank = _SEVERITY_RANKS[cur_label]
+            if rank > cur_rank:
+                best[key] = (label, score)
+            elif rank == cur_rank:
+                # Both scored: take the higher score.
+                if score is not None and (
+                    cur_score is None or score > cur_score
+                ):
+                    best[key] = (label, score)
+    result = [
+        (name, version, label, score)
+        for (name, version), (label, score) in best.items()
+    ]
+    result.sort(
+        key=lambda t: (-_SEVERITY_RANKS[t[2]], t[0], t[1])
+    )
+    return result
+
+
 def _version_tokens(version: str) -> list:
     """Sortable tokens for a version string: numeric runs become (0, int)
     and text runs (1, str), so 1.10.0 sorts after 1.9.0. A leading "v"
@@ -2851,6 +2905,11 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
 
     Returns:
         A report of known vulnerabilities (OSV/CVE ids and summaries).
+        When at least one vulnerable package is found, the header includes
+        a "Worst severity per package" block listing each vulnerable
+        package's highest CVSS band, worst-first; ``sarif_output=True``
+        maps the same data to ``worstSeverityByPackage`` in the SARIF run
+        ``properties``.
     """
     if not os.path.isfile(path):
         return f"Error: file not found: {path}"
@@ -3021,6 +3080,14 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
         f"Dependencies checked: {len(unique_triples)}\n"
         f"Vulnerable packages: {vuln_pkgs}"
     )
+    if vuln_pkgs > 0:
+        worst_lines = []
+        for name, version, label, score in _worst_severity_per_package(dep_findings):
+            line = f"  {name}=={version}: {label}"
+            if score is not None:
+                line += f" ({score:g})"
+            worst_lines.append(line)
+        header += "\nWorst severity per package:\n" + "\n".join(worst_lines)
     if min_label is not None:
         header += f"\nMinimum severity: {min_label}"
     if filtered_out:

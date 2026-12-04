@@ -6,6 +6,22 @@ actual git history — no invented features.
 ## [Unreleased]
 
 ### Added
+- `audit_dependencies`: per-package severity rollup — when at least one
+  vulnerable package is found, the text header gains a "Worst severity
+  per package" block listing each package's highest CVSS band and score,
+  sorted worst-first (CRITICAL before HIGH before MEDIUM before LOW
+  before UNKNOWN), ties broken alphabetically; `sarif_output=True`
+  carries the same data as `worstSeverityByPackage` in the SARIF run
+  `properties`, a dict mapping `"name==version"` to `{"label": label}`
+  plus `"score": score` when scored. Clean scans carry neither.
+- `tests/test_severity_rollup.py`: 17 unit tests (rollup ordering and
+  UNKNOWN handling via `_worst_severity_per_package` directly; two-package
+  text report worst-first; unscored-only package no parentheses; multi-vuln
+  rollup to single worst; alphabetical tie-break; clean scan no block;
+  `min_severity` fully-filtered package absent; partially-filtered package
+  shows kept band; rollup block before filter line; SARIF
+  `worstSeverityByPackage` present and correct; SARIF unscored entry has no
+  `score` key; clean SARIF has no key; filtered SARIF reflects kept band).
 - `scan_secrets`: AWS session-token pattern — STS session tokens (the `FQoGZXIvYXdz...` base64 form, 52+ chars) are flagged HIGH, so a committed temporary credential is caught alongside the access-key and secret-key patterns; truncated examples and wrong-prefix lookalikes stay clean.
 - `tests/test_pattern_suite.py`: 2 new cases for the AWS session-token pattern (quoted assignment + bare `export` forms as true positives; a truncated 22-char token and a wrong-prefix string as false positives).
 - `audit_dependencies`: SARIF output mode — `sarif_output=True` emits the
