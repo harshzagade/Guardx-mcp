@@ -158,6 +158,21 @@ SKIP_EXTS = {
 }
 MAX_FILE_BYTES = 1_000_000  # skip files larger than ~1 MB
 
+
+def _format_byte_limit(limit: int) -> str:
+    """Human-readable label for a byte limit used in scan headers.
+
+    Exactly ``1 MB`` for 1_000_000, whole megabytes as ``N MB``,
+    otherwise one decimal place (e.g. 500_000 → ``0.5 MB``).
+    """
+    mb = limit / 1_000_000
+    if limit == 1_000_000:
+        return "1 MB"
+    if mb == int(mb):
+        return f"{int(mb)} MB"
+    return f"{mb:.1f} MB"
+
+
 # Long (e.g. minified) lines are scanned in overlapping windows instead of
 # being skipped outright. The 500-char overlap guarantees a secret sitting
 # on a window boundary is still caught.
@@ -708,6 +723,7 @@ def _load_scan_config(scan_root: str, config_arg: str | None):
         "exclude": [],
         "entropy_threshold": ENTROPY_THRESHOLD,
         "baseline": None,
+        "max_file_bytes": MAX_FILE_BYTES,
     }
     if config_path is None:
         return settings, None
@@ -759,6 +775,14 @@ def _load_scan_config(scan_root: str, config_arg: str | None):
             if os.path.isabs(raw)
             else os.path.join(os.path.dirname(config_path), raw)
         )
+    if "max_file_bytes" in section:
+        raw = section["max_file_bytes"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return None, (
+                f"invalid config {os.path.basename(config_path)}: "
+                "max_file_bytes must be a positive integer"
+            )
+        settings["max_file_bytes"] = raw
     return settings, None
 
 
@@ -858,6 +882,7 @@ def _report_json(path, scanned, findings, unique, sev_counts, suppressed=0,
             "exclude": config["exclude"],
             "entropy_threshold": config["entropy_threshold"],
             "baseline": config["baseline"],
+            "max_file_bytes": config["max_file_bytes"],
         }
     return report
 
@@ -1272,7 +1297,7 @@ def _scan_history(repo_root: str, pathspec: str, max_commits: int, on_diff_line)
 
 def _collect_secret_findings(path, scan_root, max_findings,
                              exclude_patterns, baseline_hashes, since,
-                             history, entropy_threshold):
+                             history, entropy_threshold, max_file_bytes=None):
     """Run the secret-scan collection phase shared by `scan_secrets`
     and `generate_baseline`: file collection (working tree or git
     history), incremental-scan filtering, and the per-line matching
@@ -1459,9 +1484,10 @@ def _collect_secret_findings(path, scan_root, max_findings,
             "truncated": truncated,
         }
     else:
+        _skip_limit = max_file_bytes if max_file_bytes is not None else MAX_FILE_BYTES
         for fp in files:
             try:
-                if os.path.getsize(fp) > MAX_FILE_BYTES:
+                if os.path.getsize(fp) > _skip_limit:
                     skipped_large += 1
                     continue
                 with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
@@ -1522,6 +1548,7 @@ def scan_secrets(
     config: str | None = None,
     entropy_threshold: float | None = None,
     fail_on: str | None = None,
+    max_file_bytes: int | None = None,
 ) -> str:
     """Scan a file or directory for hardcoded secrets and credentials.
 
@@ -1580,12 +1607,14 @@ def scan_secrets(
             (a missing file simply means no config). The `[scan_secrets]`
             section holds repo-level defaults — `exclude` (a
             comma-separated string or a list of strings),
-            `entropy_threshold` (a number between 0 and 8), and `baseline`
-            (a path, resolved relative to the config file's directory) —
-            so CI runs stop repeating the same flags. Explicit `exclude=` /
-            `baseline=` / `entropy_threshold=` arguments always win over
-            the config. A malformed config is an error; unknown keys and
-            sections are ignored.
+            `entropy_threshold` (a number between 0 and 8), `baseline`
+            (a path, resolved relative to the config file's directory),
+            and `max_file_bytes` (a positive integer byte limit for the
+            large-file skip) — so CI runs stop repeating the same flags.
+            Explicit `exclude=` / `baseline=` / `entropy_threshold=` /
+            `max_file_bytes=` arguments always win over the config. A
+            malformed config is an error; unknown keys and sections are
+            ignored.
         entropy_threshold: Optional Shannon-entropy bar for the
             high-entropy heuristic, a number between 0 (exclusive) and 8
             (default 4.0). Noisy codebases can raise it (e.g. `4.5`) so
@@ -1606,6 +1635,14 @@ def scan_secrets(
             invalid value is an error naming the valid values;
             CRITICAL is not accepted — no scan finding is ever graded
             CRITICAL, so it would be a gate that can never fire.
+        max_file_bytes: Optional byte limit for the large-file skip
+            (default 1_000_000, i.e. 1 MB). Files larger than this
+            limit are skipped unread and counted in the header as
+            "Skipped (over N MB)"; the effective limit is reflected in
+            the JSON/SARIF `config` object so a CI consumer can tell
+            what threshold applied. An explicit value always wins over
+            the config file. Must be a positive integer; an invalid
+            value is an error.
 
     Returns:
         A report of likely secrets with file, line number, type, and a
@@ -1621,9 +1658,10 @@ def scan_secrets(
         secret rather than twelve independent findings — and a "Scan
         duration" line (seconds, 3 decimals; also `duration_seconds`
         in JSON output and `durationSeconds` in SARIF run properties)
-        so a slow CI scan can be profiled per run. Files over
-        1 MB (`MAX_FILE_BYTES`) are skipped unread, and the header
-        reports how many were skipped (mirrored as
+        so a slow CI scan can be profiled per run. Files over the
+        effective byte limit (default 1 MB, tunable via `max_file_bytes=`
+        or `max_file_bytes` in `.guardx.toml`) are skipped unread, and
+        the header reports how many were skipped (mirrored as
         `skipped_large_files` in JSON output) so a huge vendored file
         is never mistaken for scanned. When findings
         exist, the header also lists per-file finding counts
@@ -1707,6 +1745,23 @@ def scan_secrets(
     # The JSON/SARIF `config` object carries the effective settings, so
     # an explicit override is reflected there too, not just the file.
     config_settings["entropy_threshold"] = entropy_threshold
+    # max_file_bytes: explicit arg wins over config; validate and write back.
+    effective_max_file_bytes = (
+        max_file_bytes
+        if max_file_bytes is not None
+        else config_settings["max_file_bytes"]
+    )
+    if (
+        isinstance(effective_max_file_bytes, bool)
+        or not isinstance(effective_max_file_bytes, int)
+        or effective_max_file_bytes <= 0
+    ):
+        error = "max_file_bytes must be a positive integer"
+        if json_output:
+            return json.dumps({"tool": "scan_secrets", "path": path,
+                               "error": error})
+        return f"Error: {error}"
+    config_settings["max_file_bytes"] = effective_max_file_bytes
     # The severity gate is validated before any scanning so a bad value
     # fails fast instead of after a full scan. CRITICAL is rejected:
     # no scan finding is ever graded CRITICAL, so it would be a gate
@@ -1761,7 +1816,7 @@ def scan_secrets(
     scan_started = time.monotonic()
     data, scan_error = _collect_secret_findings(
         path, scan_root, max_findings, exclude_patterns, baseline_hashes,
-        since, history, entropy_threshold,
+        since, history, entropy_threshold, effective_max_file_bytes,
     )
     duration_seconds = round(time.monotonic() - scan_started, 3)
     if scan_error is not None:
@@ -1787,7 +1842,7 @@ def scan_secrets(
         + (" (git history)" if history else "")
         + f"\nFiles scanned: {scanned}"
         + f"\nScan duration: {duration_seconds:.3f}s"
-        + (f"\nSkipped (over 1 MB): {skipped_large}" if skipped_large else "")
+        + (f"\nSkipped (over {_format_byte_limit(effective_max_file_bytes)}): {skipped_large}" if skipped_large else "")
         + f"\nFindings: {len(findings)} ({sev_summary})\n"
         f"Unique secrets: {unique}"
     )
@@ -1913,6 +1968,7 @@ def generate_baseline(
     history: bool = False,
     config: str | None = None,
     entropy_threshold: float | None = None,
+    max_file_bytes: int | None = None,
 ) -> str:
     """Generate the finding hashes for the current scan, ready to write
     to a `.guardx-baseline` file.
@@ -1974,9 +2030,21 @@ def generate_baseline(
         return "Error: entropy_threshold must be a number between 0 and 8"
     entropy_threshold = float(entropy_threshold)
 
+    effective_max_file_bytes = (
+        max_file_bytes
+        if max_file_bytes is not None
+        else config_settings["max_file_bytes"]
+    )
+    if (
+        isinstance(effective_max_file_bytes, bool)
+        or not isinstance(effective_max_file_bytes, int)
+        or effective_max_file_bytes <= 0
+    ):
+        return "Error: max_file_bytes must be a positive integer"
+
     data, scan_error = _collect_secret_findings(
         path, scan_root, max_findings, exclude_patterns, set(),
-        since, history, entropy_threshold,
+        since, history, entropy_threshold, effective_max_file_bytes,
     )
     if scan_error is not None:
         return f"Error: {scan_error}"
