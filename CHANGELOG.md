@@ -6,6 +6,8 @@ actual git history — no invented features.
 ## [Unreleased]
 
 ### Added
+- `check_pwned_passwords_file(path)`: audits a text file with one password per line against HIBP via the batch check — blank lines are skipped and not counted, and the report keeps the batch format (header with breached/clean/error counts, one numbered summary line per password) so no password ever appears in the output; a missing/unreadable file or a file with no passwords returns an `Error: ...` string.
+- `tests/test_pwned_password_file.py`: 6 unit tests (breached+clean mix with exact header and blank lines skipped, passwords absent from output; two passwords sharing a SHA-1 prefix cost one range request; missing file, directory path, blanks-only file, and empty path errors).
 - `audit_dependencies`: per-package severity rollup — when at least one
   vulnerable package is found, the text header gains a "Worst severity
   per package" block listing each package's highest CVSS band and score,

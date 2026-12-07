@@ -3290,6 +3290,48 @@ async def check_pwned_passwords(passwords: list[str]) -> str:
     )
 
 
+@mcp.tool()
+async def check_pwned_passwords_file(path: str) -> str:
+    """Audit a file of passwords (one per line) against known breaches.
+
+    Same k-anonymity model as `check_pwned_passwords`: the file is
+    read locally and only the first 5 characters of each password's
+    SHA-1 hash are sent, so no password ever leaves this machine.
+    Blank lines (empty or whitespace-only) are skipped and not
+    counted; the result is the batch report verbatim — a header line
+    with breached/clean/error counts, then one numbered summary line
+    per password, in file order.
+
+    Args:
+        path: Filesystem path to a UTF-8 text file with one password
+            per line (e.g. an exported leaked-credential list).
+
+    Returns:
+        The batch breach report, or an "Error: ..." string when the
+        path is empty, the file cannot be read, or it holds no
+        passwords. The file path may appear in error messages; the
+        passwords themselves never appear in the output.
+    """
+    if not path or not str(path).strip():
+        return "Error: password file path cannot be empty."
+    if os.path.isdir(path):
+        return f"Error: expected a file but found a directory: {path}"
+    if not os.path.isfile(path):
+        return f"Error: password file not found: {path}"
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+    except (OSError, UnicodeError) as exc:
+        return f"Error: unable to read password file '{path}': {exc}"
+
+    passwords = [line for line in raw_text.splitlines() if line.strip()]
+    if not passwords:
+        return "Error: no passwords found in file."
+
+    return await check_pwned_passwords(passwords)
+
+
 # ---------------------------------------------------------------------------
 # Prompt: one-shot codebase audit
 # ---------------------------------------------------------------------------
