@@ -991,6 +991,44 @@ def _report_sarif(path, scan_root, scanned, findings, unique, sev_counts,
     }
 
 
+def _report_json_dependencies(path, findings, checked,
+                               vulnerable_packages, ecosystems,
+                               cache_hits=0, lookups_failed=0,
+                               min_severity=None, filtered_out=0):
+    """Build the JSON report dict for an `audit_dependencies` run.
+
+    Mirrors the `scan_secrets` JSON mode: a machine-readable report
+    for CI pipelines, with the findings passed through unchanged (each
+    finding is a dict with keys: name, version, ecosystem, id, label,
+    score, summary, aliases, guidance, fixed). The severity floor and
+    hidden count ride along only when a `min_severity` filter is in
+    effect, and the per-package worst-severity rollup only when at
+    least one finding survived the filter.
+    """
+    report: dict = {
+        "tool": "audit_dependencies",
+        "path": path,
+        "ecosystems": list(ecosystems),
+        "dependencies_checked": checked,
+        "vulnerable_packages": vulnerable_packages,
+        "cache_hits": cache_hits,
+        "lookups_failed": lookups_failed,
+        "findings": findings,
+    }
+    if min_severity is not None:
+        report["min_severity"] = min_severity
+        report["filtered_out"] = filtered_out
+    if findings:
+        worst_by_pkg: dict[str, dict] = {}
+        for name, version, label, score in _worst_severity_per_package(findings):
+            entry: dict = {"label": label}
+            if score is not None:
+                entry["score"] = score
+            worst_by_pkg[f"{name}=={version}"] = entry
+        report["worst_severity_by_package"] = worst_by_pkg
+    return report
+
+
 def _report_sarif_dependencies(path, manifest_text, findings, checked,
                                vulnerable_packages, ecosystems,
                                cache_hits=0, lookups_failed=0,
@@ -2903,7 +2941,8 @@ def _dedupe_deps(deps: list) -> tuple[list, int]:
 
 @mcp.tool()
 async def audit_dependencies(path: str, min_severity: str | None = None,
-                             sarif_output: bool = False) -> str:
+                             sarif_output: bool = False,
+                             json_output: bool = False) -> str:
     """Audit a dependency manifest against the OSV vulnerability database.
 
     Supports Python (requirements.txt, Pipenv's `Pipfile.lock` and
@@ -2969,7 +3008,17 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
             declaration line), for GitHub code scanning and other
             SARIF consumers. The `min_severity` filter applies first,
             so the SARIF carries only the vulnerabilities the text
-            report would show.
+            report would show. Cannot be combined with `json_output`.
+        json_output: Return the report as machine-readable JSON instead
+            of the text report — an object with `tool`, `path`,
+            `ecosystems`, `dependencies_checked`, `vulnerable_packages`,
+            `cache_hits`, `lookups_failed`, and `findings` (the finding
+            dicts, passed through unchanged), plus `min_severity` and
+            `filtered_out` only when a filter is in effect and
+            `worst_severity_by_package` only when at least one finding
+            survived it. Error paths return a JSON object with `tool`,
+            `path`, and `error` instead of an `Error: ...` string.
+            Cannot be combined with `sarif_output`.
 
     Returns:
         A report of known vulnerabilities (OSV/CVE ids and summaries).
@@ -2979,7 +3028,14 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
         maps the same data to ``worstSeverityByPackage`` in the SARIF run
         ``properties``.
     """
+    if json_output and sarif_output:
+        return json.dumps({"tool": "audit_dependencies", "path": path,
+                           "error": "json_output and sarif_output cannot be "
+                                    "combined: pick one report format"})
     if not os.path.isfile(path):
+        if json_output:
+            return json.dumps({"tool": "audit_dependencies", "path": path,
+                               "error": f"file not found: {path}"})
         return f"Error: file not found: {path}"
 
     min_rank = None
@@ -2987,6 +3043,12 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
     if min_severity is not None:
         min_rank = _parse_min_severity(min_severity)
         if min_rank is None:
+            if json_output:
+                return json.dumps({
+                    "tool": "audit_dependencies", "path": path,
+                    "error": f"unknown min_severity: {min_severity!r}. "
+                             "Use LOW, MEDIUM (or MED), HIGH, or CRITICAL.",
+                })
             return (
                 f"Error: unknown min_severity: {min_severity!r}. "
                 "Use LOW, MEDIUM (or MED), HIGH, or CRITICAL."
@@ -3033,6 +3095,14 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
         elif sbom_data is not None and _is_spdx(sbom_data, name_lower):
             triples = list(_parse_spdx_sbom(sbom_data))
         else:
+            if json_output:
+                return json.dumps({
+                    "tool": "audit_dependencies", "path": path,
+                    "error": f"Unsupported manifest: {name_lower}. "
+                             "Provide a requirements.txt, package.json, go.mod, pom.xml, "
+                             "build.gradle / build.gradle.kts, package-lock.json, "
+                             "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json).",
+                })
             return (
                 f"Unsupported manifest: {name_lower}. "
                 "Provide a requirements.txt, package.json, go.mod, pom.xml, "
@@ -3040,6 +3110,14 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
                 "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json)."
             )
     else:
+        if json_output:
+            return json.dumps({
+                "tool": "audit_dependencies", "path": path,
+                "error": f"Unsupported manifest: {name_lower}. "
+                         "Provide a requirements.txt, package.json, go.mod, pom.xml, "
+                         "build.gradle / build.gradle.kts, package-lock.json, "
+                         "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json).",
+            })
         return (
             f"Unsupported manifest: {name_lower}. "
             "Provide a requirements.txt, package.json, go.mod, pom.xml, "
@@ -3048,6 +3126,20 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
         )
 
     if not triples:
+        if json_output:
+            return json.dumps({
+                "tool": "audit_dependencies", "path": path,
+                "error": f"No pinned dependencies found in {path}. "
+                         '(Only exact versions are checked: "pkg==1.2.3" for pip, '
+                         '"1.2.3" for npm, a go.mod require line, a pom.xml '
+                         "dependency with a groupId, artifactId, and version, or a "
+                         "Gradle dependency with a pinned group:artifact:version; "
+                         "lockfiles "
+                         "contribute every package entry they contain, and a "
+                         "Pipfile contributes its `==`-pinned entries; "
+                         "SBOM components "
+                         "need a package URL with a supported ecosystem and a version.)",
+            })
         return (
             f"No pinned dependencies found in {path}. "
             '(Only exact versions are checked: "pkg==1.2.3" for pip, '
@@ -3164,6 +3256,11 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
         header += f"\nOSV cache hits: {cache_hits}"
     if errors:
         header += f"\nLookups failed (network): {errors}"
+    if json_output:
+        return json.dumps(_report_json_dependencies(
+            path, dep_findings, len(unique_triples), vuln_pkgs,
+            ecosystems, cache_hits, errors,
+            min_severity=min_label, filtered_out=filtered_out), indent=2)
     if sarif_output:
         return json.dumps(_report_sarif_dependencies(
             path, text, dep_findings, len(unique_triples), vuln_pkgs,
