@@ -2557,6 +2557,161 @@ def _parse_package_lock(text: str):
     yield from walk_deps(data.get("dependencies"))
 
 
+def _parse_yarn_lock(text: str):
+    """Yield (name, version) pairs from a ``yarn.lock`` (v1 classic or Berry v2+).
+
+    **v1 (classic yarn)**
+    Entry headers are one or more comma-separated descriptors ending with
+    ``:``, not indented. Each descriptor is a quoted or unquoted
+    ``name@range`` string. The resolved version follows on the next
+    indented line as ``  version "x.y.z"``. Scoped names (``@scope/name``)
+    contain a leading ``@``; splitting on the **last** ``@`` separates the
+    name from the range in both scoped and simple cases.
+
+    **Berry v2/3/4 (v6 / v8 metadata)**
+    Descriptors carry an explicit protocol: ``name@npm:range``. Only
+    ``npm:`` entries are audited; ``workspace:``, ``patch:``, ``file:``,
+    ``link:``, and any other protocol entries are skipped entirely. The
+    version line is unquoted: ``  version: x.y.z``.
+
+    Rules applied to both formats:
+    - Parse line by line; never raise on malformed or empty input.
+    - Each descriptor in one entry maps to the same resolved version: one
+      ``(name, version)`` pair is yielded per descriptor (after protocol
+      filtering).
+    - Exact ``(name, version)`` duplicates across entries are yielded once
+      (first-seen order).
+    - The ``__metadata:`` block (Berry) has no version line and is skipped.
+    - Versions are kept as written (bare semver; no leading ``v`` stripping).
+    """
+    if not text or not text.strip():
+        return
+
+    seen: set[tuple[str, str]] = set()
+    # Descriptors of the entry currently being read, as (name, skip)
+    # pairs; skip=True means the descriptor was filtered out (a non-npm
+    # protocol, `__metadata`, or unparseable) and must not emit a pair
+    # even when the entry's version line is found.
+    current_descriptors: list[tuple[str, bool]] = []
+    has_version = False
+
+    def _parse_descriptor(raw: str) -> tuple[str, bool]:
+        """(name, skip) from one descriptor string (quotes already stripped).
+
+        Scoped names (``@scope/name@range``) split on the *last* ``@``;
+        plain names split on the *first* ``@`` — a patch descriptor such as
+        ``pkg@patch:orig@^1.0.0#./p.patch`` must split at the first ``@``,
+        or the ``patch:`` protocol would hide inside the name. A Berry
+        alias (``alias@npm:real@range`` / ``@scope/alias@npm:@scope/real@range``)
+        resolves to the real package name; a plain ``npm:`` protocol
+        descriptor (``pkg@npm:^1.0.0``) keeps its own name.
+        """
+        raw = raw.strip()
+        if not raw or raw == "__metadata":
+            return ("", True)
+        # Non-registry protocols anywhere in the descriptor: skip the
+        # whole entry. Checked first, because a scoped patch descriptor
+        # (``@scope/pkg@patch:@scope/orig@1.0.0#...``) would otherwise
+        # split on the wrong '@' and look like a real package.
+        if any(m in raw for m in ("@patch:", "@workspace:", "@file:",
+                                  "@link:", "@portal:", "@exec:",
+                                  "@git+", "@https:", "@http:")):
+            return ("", True)
+        # Berry alias: "@npm:" followed by a real name@range resolves to
+        # the real package. A bare "npm:" range ("pkg@npm:^1.0.0") has no
+        # '@' after the marker and falls through to normal parsing.
+        npm_idx = raw.find("@npm:")
+        if npm_idx != -1:
+            target = raw[npm_idx + len("@npm:"):]
+            if "@" in target:
+                if target.startswith("@"):
+                    at = target.rfind("@")
+                else:
+                    at = target.find("@")
+                if at > 0:
+                    return (target[:at], False)
+        if raw.startswith("@"):
+            at = raw.rfind("@")
+            if at <= 0:
+                return ("", True)
+        else:
+            at = raw.find("@")
+            if at <= 0:
+                return ("", True)
+        name = raw[:at]
+        rest = raw[at + 1:]
+        if not name:
+            return ("", True)
+        for proto in ("npm:", "workspace:", "patch:", "file:", "link:",
+                      "portal:", "exec:"):
+            if rest.startswith(proto):
+                return (name, proto != "npm:")
+        if rest.startswith(("git+", "https:", "http:")):
+            return (name, True)
+        return (name, False)
+
+    def _split_header(header: str):
+        """Split a v1 entry header on commas outside double quotes.
+
+        A range may itself contain a comma (``"pkg@>=1.0.0, <2.0.0"``);
+        a naive split would cut that descriptor in two.
+        """
+        parts = []
+        current = []
+        in_quotes = False
+        for ch in header:
+            if ch == '"':
+                in_quotes = not in_quotes
+                current.append(ch)
+            elif ch == "," and not in_quotes:
+                parts.append("".join(current))
+                current = []
+            else:
+                current.append(ch)
+        parts.append("".join(current))
+        return parts
+
+    for raw_line in text.splitlines():
+        line = raw_line
+
+        # Version line (indented) — checked first so it is never mistaken
+        # for a header: v1 `  version "x.y.z"`, Berry `  version: x.y.z`.
+        if line.startswith("  "):
+            stripped = line.strip()
+            version: str | None = None
+            m = re.match(r'^version\s+"([^"]+)"$', stripped)
+            if m:
+                version = m.group(1)
+            if version is None:
+                m = re.match(r'^version:\s+"?([^\s"]+)"?$', stripped)
+                if m:
+                    version = m.group(1)
+            if version is not None and not has_version:
+                has_version = True
+                for name, skip in current_descriptors:
+                    if skip or not name:
+                        continue
+                    pair = (name, version)
+                    if pair not in seen:
+                        seen.add(pair)
+                        yield pair
+            continue
+
+        # Entry header (not indented, ends with ':'): one or more
+        # comma-separated descriptors. A new header discards the previous
+        # entry, which had no version line and is skipped.
+        if line.endswith(":") and not line.startswith(" ") and not line.startswith("#"):
+            current_descriptors = []
+            has_version = False
+            header = line[:-1]  # strip trailing ':'
+            for rd in _split_header(header):
+                rd = rd.strip().strip('"')
+                if not rd:
+                    continue
+                current_descriptors.append(_parse_descriptor(rd))
+        # Blank lines, comments and anything else are ignored.
+
+
 def _parse_toml_lock(text: str):
     """Yield (name, version) pairs from `poetry.lock` / `Cargo.lock`.
 
@@ -2952,7 +3107,8 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
     Maven coordinates). Only pinned/exact versions
     are checked. Lockfiles
     resolve transitive dependencies too: `package-lock.json` (npm),
-    `poetry.lock` (PyPI), `Cargo.lock` (crates.io), and `Pipfile.lock`
+    `yarn.lock` (npm, v1 classic and Berry v2/3/4), `poetry.lock` (PyPI),
+    `Cargo.lock` (crates.io), and `Pipfile.lock`
     (PyPI, `default` + `develop` sections; unpinned, editable, and
     git/path entries skipped) — so a
     vulnerability in a dependency-of-a-dependency is caught even when
@@ -2984,7 +3140,7 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
     Args:
         path: Path to a requirements.txt, package.json, go.mod, pom.xml,
             build.gradle / build.gradle.kts, lockfile (package-lock.json,
-            poetry.lock, Cargo.lock, Pipfile.lock), Pipfile, or
+            yarn.lock, poetry.lock, Cargo.lock, Pipfile.lock), Pipfile, or
             CycloneDX / SPDX SBOM (.json).
         min_severity: Optional severity floor ("LOW", "MEDIUM"/"MED",
             "HIGH", "CRITICAL", any case). Vulnerabilities below the
@@ -3067,6 +3223,8 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
     triples: list[tuple[str, str, str]] = []
     if name_lower == "package-lock.json":
         triples = [(n, v, "npm") for n, v in _parse_package_lock(text)]
+    elif name_lower == "yarn.lock":
+        triples = [(n, v, "npm") for n, v in _parse_yarn_lock(text)]
     elif name_lower == "poetry.lock":
         triples = [(n, v, "PyPI") for n, v in _parse_toml_lock(text)]
     elif name_lower == "cargo.lock":
@@ -3100,13 +3258,13 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
                     "tool": "audit_dependencies", "path": path,
                     "error": f"Unsupported manifest: {name_lower}. "
                              "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-                             "build.gradle / build.gradle.kts, package-lock.json, "
+                             "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
                              "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json).",
                 })
             return (
                 f"Unsupported manifest: {name_lower}. "
                 "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-                "build.gradle / build.gradle.kts, package-lock.json, "
+                "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
                 "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json)."
             )
     else:
@@ -3115,13 +3273,13 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
                 "tool": "audit_dependencies", "path": path,
                 "error": f"Unsupported manifest: {name_lower}. "
                          "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-                         "build.gradle / build.gradle.kts, package-lock.json, "
+                         "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
                          "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json).",
             })
         return (
             f"Unsupported manifest: {name_lower}. "
             "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-            "build.gradle / build.gradle.kts, package-lock.json, "
+            "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
             "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json)."
         )
 
