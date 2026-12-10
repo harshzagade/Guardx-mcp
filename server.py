@@ -2712,6 +2712,196 @@ def _parse_yarn_lock(text: str):
         # Blank lines, comments and anything else are ignored.
 
 
+def _parse_pnpm_lock(text: str):
+    """Yield ``(name, version)`` pairs from a ``pnpm-lock.yaml`` (v6 or v9).
+
+    Parses line-by-line without a YAML library (stdlib-only, Python 3.10-safe).
+    Never raises on malformed or empty input.
+
+    **Sections recognised**
+
+    ``packages:``
+        Each package entry is a column-2 key of the form
+        ``/name@version:`` or ``/@scope/name@version:``.  The leading
+        ``/`` and trailing ``:`` are stripped; a trailing ``(...)`` peer
+        suffix (e.g. ``(react@18.2.0)``) is stripped before splitting
+        name from version on the *last* ``@`` (scoped names begin with
+        ``@``, so the first ``@`` is part of the name).  Aliased entries
+        of the form ``/alias@npm:real@1.0.0`` — where the key contains
+        ``@npm:`` — resolve to the *real* package (the ``name@version``
+        after the ``npm:`` prefix) instead of the alias.  Keys whose
+        resolved version starts with ``file:``, ``link:``, ``git+``,
+        ``http:``, or ``https:`` are skipped.
+
+    ``importers:``
+        Each importer block lists ``dependencies:``, ``devDependencies:``,
+        and ``optionalDependencies:`` groups.  Under each group, package
+        names appear at indent 6 (ending with ``:``) and their resolved
+        ``version:`` field appears at indent 8.  The ``specifier:`` field
+        (the range written in package.json) is never treated as a version.
+        Non-registry versions (``file:``, ``link:``, ``git+``, ``http``)
+        are skipped.  Importers entries cover direct dependencies; in a
+        complete lockfile they are already present in ``packages:``, but
+        they are read too so a lockfile without a ``packages:`` section
+        still yields its direct dependencies.
+
+    ``snapshots:``
+        Present in v9; repeats the same keys as ``packages:`` and is
+        ignored entirely to avoid double-counting.
+
+    **Deduplication**
+        Exact ``(name, version)`` duplicates across sections are yielded
+        once, in first-seen order.
+    """
+    if not text or not text.strip():
+        return
+
+    seen: set[tuple[str, str]] = set()
+
+    # Sections: "packages", "importers", "snapshots", or None (other/top-level)
+    section: str | None = None
+
+    # Importer-section state
+    _DEP_GROUPS = {"dependencies:", "devdependencies:", "optionaldependencies:"}
+    in_dep_group = False          # currently inside a dep-group block
+    importer_pkg_name: str | None = None  # package name at indent-6
+
+    def _emit(name: str, version: str):
+        pair = (name, version)
+        if pair not in seen:
+            seen.add(pair)
+            return pair
+        return None
+
+    def _split_packages_key(key: str):
+        """(name, version) from a packages-section key, or None to skip."""
+        # Strip leading '/' and trailing peer suffix '(...)'
+        key = key.lstrip("/")
+        paren = key.find("(")
+        if paren != -1:
+            key = key[:paren]
+        key = key.strip()
+        if not key:
+            return None
+
+        # Non-registry targets (file:/link:/git+/http(s):) are skipped
+        # before any splitting: a git URL can itself contain '@'
+        # (e.g. git+ssh://git@github.com/...), which would defeat the
+        # last-'@' split below.
+        if any(m in key for m in ("@file:", "@link:", "@git+", "@http:", "@https:")):
+            return None
+
+        # Aliased key: contains '@npm:' — resolve to the real package.
+        # e.g. "alias@npm:real@1.0.0"  ->  name="real", version="1.0.0"
+        npm_marker = "@npm:"
+        npm_idx = key.find(npm_marker)
+        if npm_idx != -1:
+            key = key[npm_idx + len(npm_marker):]
+
+        # Split on last '@' to separate name from version.
+        at = key.rfind("@")
+        if at <= 0:
+            return None
+        name = key[:at]
+        version = key[at + 1:]
+        if not name or not version:
+            return None
+        # Skip non-registry versions
+        if version.startswith(("file:", "link:", "git+", "http:", "https:")):
+            return None
+        return name, version
+
+    for raw_line in text.splitlines():
+        # Ignore tab-indented lines (malformed)
+        if raw_line.startswith("\t"):
+            continue
+
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        # Column-0 lines ending with ':' set the current section.
+        if indent == 0 and stripped.endswith(":") and " " not in stripped:
+            section_name = stripped[:-1].lower()
+            if section_name in ("packages", "importers", "snapshots"):
+                section = section_name
+            else:
+                section = None
+            in_dep_group = False
+            importer_pkg_name = None
+            continue
+
+        # --- packages section ---
+        if section == "packages":
+            if indent == 2 and stripped.endswith(":"):
+                # Keys are '/name@version:' but may be quoted or slash-less
+                # in hand-written or newer lockfiles; strip matching quotes.
+                key = stripped[:-1].strip().strip("\"'")
+                result = _split_packages_key(key)
+                if result is not None:
+                    pair = _emit(result[0], result[1])
+                    if pair is not None:
+                        yield pair
+            continue
+
+        # --- snapshots section: ignored ---
+        if section == "snapshots":
+            continue
+
+        # --- importers section ---
+        if section == "importers":
+            # Indent-2: importer paths (e.g. ".:", "packages/foo:") — reset state
+            if indent == 2:
+                in_dep_group = False
+                importer_pkg_name = None
+                continue
+            # Indent-4: dependency group headers
+            if indent == 4:
+                importer_pkg_name = None
+                in_dep_group = stripped.lower() in _DEP_GROUPS
+                continue
+            if not in_dep_group:
+                continue
+            # Indent-6: package name line ending with ':'
+            if indent == 6 and stripped.endswith(":") and ":" not in stripped[:-1]:
+                importer_pkg_name = stripped[:-1]
+                continue
+            # Indent-8: field lines under the current package name
+            if indent == 8 and importer_pkg_name is not None:
+                # Ignore specifier lines
+                if stripped.startswith("specifier:"):
+                    continue
+                if stripped.startswith("version:"):
+                    raw_ver = stripped[len("version:"):].strip().strip("'\"")
+                    # Strip peer suffix
+                    paren = raw_ver.find("(")
+                    if paren != -1:
+                        raw_ver = raw_ver[:paren].rstrip()
+                    if not raw_ver:
+                        continue
+                    if raw_ver.startswith(("file:", "link:", "git+", "http:", "https:")):
+                        continue
+                    # Aliased dep: version is "real-pkg@1.2.3" — resolve
+                    # to the real package name and version.
+                    pkg_name = importer_pkg_name
+                    if "@" in raw_ver:
+                        if raw_ver.startswith("@"):
+                            at = raw_ver.rfind("@")
+                        else:
+                            at = raw_ver.find("@")
+                        if at > 0:
+                            pkg_name, raw_ver = raw_ver[:at], raw_ver[at + 1:]
+                    pair = _emit(pkg_name, raw_ver)
+                    if pair is not None:
+                        yield pair
+                continue
+            # Any other indent inside importers clears pkg name if shallower than 8
+            if indent < 8:
+                importer_pkg_name = None
+
+
 def _parse_toml_lock(text: str):
     """Yield (name, version) pairs from `poetry.lock` / `Cargo.lock`.
 
@@ -3107,7 +3297,8 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
     Maven coordinates). Only pinned/exact versions
     are checked. Lockfiles
     resolve transitive dependencies too: `package-lock.json` (npm),
-    `yarn.lock` (npm, v1 classic and Berry v2/3/4), `poetry.lock` (PyPI),
+    `yarn.lock` (npm, v1 classic and Berry v2/3/4), `pnpm-lock.yaml`
+    (npm, v6 + v9), `poetry.lock` (PyPI),
     `Cargo.lock` (crates.io), and `Pipfile.lock`
     (PyPI, `default` + `develop` sections; unpinned, editable, and
     git/path entries skipped) — so a
@@ -3140,7 +3331,8 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
     Args:
         path: Path to a requirements.txt, package.json, go.mod, pom.xml,
             build.gradle / build.gradle.kts, lockfile (package-lock.json,
-            yarn.lock, poetry.lock, Cargo.lock, Pipfile.lock), Pipfile, or
+            yarn.lock, pnpm-lock.yaml, poetry.lock, Cargo.lock, Pipfile.lock),
+            Pipfile, or
             CycloneDX / SPDX SBOM (.json).
         min_severity: Optional severity floor ("LOW", "MEDIUM"/"MED",
             "HIGH", "CRITICAL", any case). Vulnerabilities below the
@@ -3225,6 +3417,8 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
         triples = [(n, v, "npm") for n, v in _parse_package_lock(text)]
     elif name_lower == "yarn.lock":
         triples = [(n, v, "npm") for n, v in _parse_yarn_lock(text)]
+    elif name_lower == "pnpm-lock.yaml":
+        triples = [(n, v, "npm") for n, v in _parse_pnpm_lock(text)]
     elif name_lower == "poetry.lock":
         triples = [(n, v, "PyPI") for n, v in _parse_toml_lock(text)]
     elif name_lower == "cargo.lock":
@@ -3258,13 +3452,13 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
                     "tool": "audit_dependencies", "path": path,
                     "error": f"Unsupported manifest: {name_lower}. "
                              "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-                             "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
+                             "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, pnpm-lock.yaml, "
                              "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json).",
                 })
             return (
                 f"Unsupported manifest: {name_lower}. "
                 "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-                "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
+                "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, pnpm-lock.yaml, "
                 "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json)."
             )
     else:
@@ -3273,13 +3467,13 @@ async def audit_dependencies(path: str, min_severity: str | None = None,
                 "tool": "audit_dependencies", "path": path,
                 "error": f"Unsupported manifest: {name_lower}. "
                          "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-                         "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
+                         "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, pnpm-lock.yaml, "
                          "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json).",
             })
         return (
             f"Unsupported manifest: {name_lower}. "
             "Provide a requirements.txt, package.json, go.mod, pom.xml, "
-            "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, "
+            "build.gradle / build.gradle.kts, package-lock.json, yarn.lock, pnpm-lock.yaml, "
             "poetry.lock, Cargo.lock, Pipfile.lock, Pipfile, or a CycloneDX or SPDX SBOM (.json)."
         )
 
